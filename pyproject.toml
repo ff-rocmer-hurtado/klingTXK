@@ -1,0 +1,14 @@
+[project]
+name = "klingtrix"
+version = "0.1.0"
+description = "Image-to-video vertical local para Instagram, sobre LTX-2 en Apple Silicon"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["gradio>=5.0", "pillow>=10.4.0"]
+
+[project.scripts]
+klingtrix = "klingtrix.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
