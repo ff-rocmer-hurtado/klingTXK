@@ -232,23 +232,53 @@ def build_generate_command(
     return command
 
 
+_STEP_LINE = re.compile(r"Denoising(?: \([^)]*\))?:.*\d+\s*/\s*\d+|\[estimate\]")
+
+
+def _emit_progress(buffer: str, on_output: Callable[[str], None]) -> str:
+    """Entrega cada línea ya cerrada y, si hace falta, la barra que aún no tiene salto de línea.
+
+    tqdm reescribe la misma línea con un retorno de carro y no pone un salto
+    hasta el paso siguiente. Esa línea ya trae el ``3/8``; esperarla no aporta
+    nada y la barra se quedaría atrás.
+    """
+    pieces = re.split(r"[\r\n]", buffer)
+    pending = pieces.pop()
+    for piece in pieces:
+        text = piece.strip()
+        if text:
+            on_output(text)
+    current = pending.strip()
+    if current and _STEP_LINE.search(current):
+        on_output(current)
+    return pending
+
+
 def _stream_lines(process: subprocess.Popen[bytes], on_output: Callable[[str], None]) -> None:
+    """Lee en cuanto el motor escribe.
+
+    ``stdout.read(4096)`` del buffer de Python espera a llenar esos bytes o a
+    que el proceso termine. Con eso la barra se quedaba en 1% toda la
+    generación. ``os.read`` devuelve lo que ya está escrito y se bloquea
+    hasta el próximo texto: no hace sondeo ni trabajo extra en el modelo.
+    """
     assert process.stdout is not None
+    fd = process.stdout.fileno()
     buffer = ""
-    while True:
-        raw = process.stdout.read(4096)
-        if not raw:
-            break
-        buffer += raw.decode("utf-8", errors="replace")
-        pieces = re.split(r"[\r\n]", buffer)
-        buffer = pieces.pop()
-        for piece in pieces:
-            text = piece.strip()
-            if text:
-                on_output(text)
-    tail = buffer.strip()
-    if tail:
-        on_output(tail)
+    try:
+        while True:
+            try:
+                raw = os.read(fd, 4096)
+            except OSError:
+                break
+            if not raw:
+                break
+            buffer = _emit_progress(buffer + raw.decode("utf-8", errors="replace"), on_output)
+        tail = buffer.strip()
+        if tail:
+            on_output(tail)
+    finally:
+        process.stdout.close()
 
 
 def generate(

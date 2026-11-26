@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import subprocess
 import threading
+from datetime import datetime
 from pathlib import Path
 
 import gradio as gr
@@ -89,8 +90,10 @@ _live_bar = progress_markup(0, "En espera")
 _live_busy = False
 _live_fraction = 0.0
 _live_label = "En espera"
-_last_poll: tuple[str, str | None, str, bool, str] | None = None
+_last_poll: tuple[str, str, bool, str, str | None] | None = None
 _active_output: str | None = None
+_tracker = GenerationProgress()
+_job_started = ""
 
 
 def begin_job() -> bool:
@@ -311,6 +314,19 @@ def _read_live() -> tuple[str, str | None, str, bool, float, str, str]:
         )
 
 
+def _mark_started() -> None:
+    global _job_started
+    _job_started = datetime.now().strftime("%H:%M")
+
+
+def _with_start(text: str) -> str:
+    if not _job_started:
+        return text
+    if text.endswith("."):
+        text = text[:-1]
+    return f"{text}. Empezó a las {_job_started}."
+
+
 def waiting_message(job: Job) -> str:
     if not models_ready():
         return (
@@ -335,28 +351,36 @@ def _run_one(job: Job) -> str:
         _set_active_output(None)
 
 
+def _begin_tracker() -> GenerationProgress:
+    global _tracker
+    _tracker = GenerationProgress()
+    return _tracker
+
+
 def _run_one_body(job: Job) -> str:
+    tracker = _begin_tracker()
+    _mark_started()
     _publish(
-        waiting_message(job),
+        _with_start(waiting_message(job)),
         progress_markup(0.01, "Preparando"),
         busy=True,
         fraction=0.01,
         label="Preparando",
         keep_video=True,
     )
-    tracker = GenerationProgress()
     holder = _ProcessBox()
 
     def on_output(line: str) -> None:
         if not tracker.feed(line):
             return
-        percent = round(tracker.fraction * 100)
+        fraction, label = tracker.display()
+        percent = round(fraction * 100)
         _publish(
-            f"{percent}% · {tracker.label}. No cierres esta ventana.",
-            progress_markup(tracker.fraction, tracker.label),
+            _with_start(f"{percent}% · {label}. No cierres esta ventana."),
+            progress_markup(fraction, label),
             busy=True,
-            fraction=tracker.fraction,
-            label=tracker.label,
+            fraction=fraction,
+            label=label,
             keep_video=True,
         )
 
@@ -417,23 +441,10 @@ def _worker(token: int, first: Job) -> None:
         stop_if_owner(token)
 
 
-def start_now(job: Job) -> str:
-    """Arranca este video ya, sin ponerlo detrás de la cola. No hace nada si hay otro en curso."""
-    global _job_running, _job_token
-    with _job_lock:
-        if _job_running:
-            return "busy"
-        _job_running = True
-        _job_cancel.clear()
-        _job_token += 1
-        token = _job_token
-    _launch_staged("start", token, job)
-    return "started"
-
-
 def _launch_staged(mode: str, token: int | None, first: Job | None) -> str:
     if mode == "start" and token is not None and first is not None:
-        _publish(waiting_message(first), progress_markup(0.01, "Preparando"), busy=True, fraction=0.01, label="Preparando", keep_video=True)
+        _mark_started()
+        _publish(_with_start(waiting_message(first)), progress_markup(0.01, "Preparando"), busy=True, fraction=0.01, label="Preparando", keep_video=True)
         threading.Thread(target=_worker, args=(token, first), daemon=True).start()
         return "started"
     return "queued"
@@ -447,12 +458,12 @@ def generate_clip(
     seconds: float,
     preset: str,
     audio: bool | str,
+    copies: float = 1,
     progress: gr.Progress = gr.Progress(),
 ):
     audio_on = wants_audio(audio)
     idle = progress_markup(0, "En espera")
     start = _as_path(image)
-    end_image = _as_path(end)
     if start is None:
         yield _screen("Elige una imagen para empezar.", None, idle, busy=False)
         return
@@ -462,22 +473,24 @@ def generate_clip(
 
     yield _screen("Revisando la imagen…", None, idle, busy=True)
     try:
-        job = plan_job(
-            image=start,
-            prompt=prompt,
-            end=end_image,
-            motion=motion,
-            seconds=float(seconds),
-            preset=preset,
-            audio=audio_on,
+        jobs = plan_copies(
+            image,
+            prompt,
+            end,
+            motion,
+            seconds,
+            preset,
+            audio_on,
+            copies,
         )
     except ValueError as exc:
         yield _screen(str(exc), None, idle, busy=False)
         return
 
-    if start_now(job) == "busy":
+    mode, token, first = stage_jobs(jobs)
+    if _launch_staged(mode, token, first) == "queued":
         yield _screen(
-            "Ya se está generando un video. En la pestaña Cola puedes dejar el siguiente en espera.",
+            f"En cola: {len(jobs)} videos de {jobs[0].image.name}. Empiezan cuando termine el actual.",
             gr.skip(),
             gr.skip(),
             busy=True,
@@ -487,7 +500,10 @@ def generate_clip(
         progress(0.01, desc="1% · Preparando")
     except Exception:
         pass
-    yield _screen(_live_status, _live_video, _live_bar, busy=True)
+    status = _live_status
+    if len(jobs) > 1:
+        status = f"{status} Quedan {len(jobs) - 1} en la cola."
+    yield _screen(status, _live_video, _live_bar, busy=True)
 
 
 def plan_copies(
@@ -534,20 +550,15 @@ def add_to_queue(
     seconds: float,
     preset: str,
     audio: bool | str,
-    copies: float = 1,
 ) -> str:
     try:
-        jobs = plan_copies(image, prompt, end, motion, seconds, preset, audio, copies)
+        jobs = plan_copies(image, prompt, end, motion, seconds, preset, audio, 1)
     except ValueError as exc:
         return f"{exc}\n{describe_queue()}"
     mode, token, first = stage_jobs(jobs)
     if _launch_staged(mode, token, first) == "started":
-        extra = "" if len(jobs) == 1 else f" Quedan {len(jobs) - 1} detrás."
-        return f"No había un video en curso, así que empieza ahora.{extra}\n{describe_queue()}"
-    return (
-        f"En cola: {len(jobs)} videos de {jobs[0].image.name}. "
-        f"Empiezan cuando termine el actual.\n{describe_queue()}"
-    )
+        return f"No había un video en curso, así que empieza ahora.\n{describe_queue()}"
+    return f"En cola: {jobs[0].image.name}. Empieza cuando termine el video actual.\n{describe_queue()}"
 
 
 def start_queue() -> str:
@@ -578,16 +589,25 @@ def open_output_folder() -> str:
 def poll(progress: gr.Progress = gr.Progress()):
     global _last_poll
     status, video, bar, busy, fraction, label, queue_text = _read_live()
-    if busy and fraction > 0:
+    if busy and fraction < 1:
+        shown, shown_label = _tracker.display()
+        shown = max(fraction, shown)
+        if shown_label:
+            label = shown_label
+        status = _with_start(f"{round(shown * 100)}% · {label}. No cierres esta ventana.")
+        bar = progress_markup(shown, label)
         try:
-            progress(fraction, desc=f"{round(fraction * 100)}% · {label}")
+            progress(shown, desc=f"{round(shown * 100)}% · {label}")
         except Exception:
             pass
-    snap = (status, video, bar, busy, queue_text)
+    snap = (status, bar, busy, queue_text, video)
     if snap == _last_poll:
         return (gr.skip(),) * 6
+    previous_video = None if _last_poll is None else _last_poll[4]
     _last_poll = snap
-    return _screen(status, video, bar, busy=busy, queue_text=queue_text)
+    video_out = gr.skip() if video == previous_video else video
+    generar, cancelar = _buttons(busy=busy)
+    return status, video_out, bar, generar, cancelar, queue_text
 
 
 def search_updates():
@@ -631,6 +651,7 @@ def build_demo() -> gr.Blocks:
         gr.Markdown(
             "# KlingTrix\n"
             "Elige una imagen, describe el movimiento y pulsa Generar. "
+            "Si pides varios, los demás entran solos a la cola. "
             "Cuando termine, el video aparece al lado y queda guardado en `output/`."
         )
         with gr.Row():
@@ -649,6 +670,7 @@ def build_demo() -> gr.Blocks:
                     )
                     video = gr.Video(label="Video", interactive=False, height=PREVIEW_HEIGHT)
                 prompt, motion, seconds, preset, audio = _clip_controls()
+                copies = gr.Slider(label="Cantidad", minimum=1, maximum=MAX_COPIES, value=1, step=1)
                 bar = gr.HTML(value=progress_markup(0, "En espera"))
                 with gr.Row():
                     button = gr.Button("Generar", variant="primary", scale=3)
@@ -661,8 +683,7 @@ def build_demo() -> gr.Blocks:
                 )
             with gr.Tab("Cola"):
                 gr.Markdown(
-                    "Arma otro video aquí. La cantidad indica cuántas veces se genera ese mismo prompt. "
-                    "Si ya hay uno en curso, entran a la cola y empiezan solos cuando termine."
+                    "Agrega aquí otra imagen. Entra a la cola y empieza cuando termine lo que esté en Generar."
                 )
                 with gr.Row(elem_classes=["preview-row"]):
                     queued_image = gr.Image(label="Imagen", type="filepath", sources=["upload"], height=PREVIEW_HEIGHT)
@@ -673,7 +694,6 @@ def build_demo() -> gr.Blocks:
                         height=PREVIEW_HEIGHT,
                     )
                 queued_prompt, queued_motion, queued_seconds, queued_preset, queued_audio = _clip_controls()
-                copies = gr.Slider(label="Cantidad con este prompt", minimum=1, maximum=MAX_COPIES, value=1, step=1)
                 with gr.Row():
                     enqueue = gr.Button("Agregar a la cola", variant="primary", scale=2)
                     resume = gr.Button("Empezar la cola", scale=1)
@@ -684,7 +704,7 @@ def build_demo() -> gr.Blocks:
         cancel.click(cancel_generation, outputs=[status])
         button.click(
             generate_clip,
-            inputs=[image, prompt, end, motion, seconds, preset, audio],
+            inputs=[image, prompt, end, motion, seconds, preset, audio, copies],
             outputs=[status, video, bar, button, cancel, queue_box],
         )
         enqueue.click(
@@ -697,7 +717,6 @@ def build_demo() -> gr.Blocks:
                 queued_seconds,
                 queued_preset,
                 queued_audio,
-                copies,
             ],
             outputs=[queue_box],
         )

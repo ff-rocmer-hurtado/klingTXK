@@ -112,6 +112,54 @@ class UpdateTests(unittest.TestCase):
         step.feed("Denoising:  38%|███▊      | 3/8 [00:10<?, ?it/s]")
         self.assertEqual(step.label, "Primera pasada, 3 de 8")
 
+    def test_a_live_engine_log_leaves_the_one_percent_mark(self) -> None:
+        from klingtrix.engine import _emit_progress
+        from klingtrix.progress import GenerationProgress
+
+        raw = (
+            "[Loading text encoder (Gemma)] ...\n"
+            "[estimate] denoising: 8 steps x 1 passes over 1540 video + 51 audio tokens = 8 forwards\n"
+            "\rDenoising:   0%|          | 0/8 [00:00<?, ?it/s]\r"
+            "                                                \r"
+            "[estimate] denoising: ~1 min 42 s remaining (14.5 s/forward) (first step includes warm-up)\n"
+            "\rDenoising:  12%|█▎        | 1/8 [00:14<01:41, 14.53s/it]"
+        )
+        tracker = GenerationProgress()
+        _emit_progress(raw, tracker.feed)
+        self.assertGreater(tracker.fraction, 0.18)
+        self.assertIn("Primera pasada, 1 de 8", tracker.label)
+        self.assertIn("1 min 42 s", tracker.label)
+        shown, _label = tracker.display(now=(tracker._started or 0) + 14.5)
+        self.assertGreater(shown, tracker.fraction)
+
+    def test_poll_prints_the_step_instead_of_one_percent(self) -> None:
+        from klingtrix import ui
+
+        ui.finish_job()
+        ui._last_poll = None
+        tracker = ui._begin_tracker()
+        tracker.feed("[estimate] denoising: 8 steps x 1 passes over 1540 video + 51 audio tokens = 8 forwards")
+        tracker.feed("Denoising:  12%|█▎        | 1/8 [00:14<01:41, 14.53s/it]")
+        ui._publish(
+            "Generando",
+            ui.progress_markup(0.01, "Preparando"),
+            busy=True,
+            fraction=0.01,
+            label="Preparando",
+            keep_video=True,
+        )
+        status, _video, bar, *_rest = ui.poll(lambda *_args, **_kwargs: None)
+        ui._job_started = "10:41"
+        status, _video, bar, *_rest = ui.poll(lambda *_args, **_kwargs: None)
+        self.assertIn("Empezó a las 10:41", status)
+        ui._job_started = ""
+        status, _video, bar, *_rest = ui.poll(lambda *_args, **_kwargs: None)
+        self.assertIn("Primera pasada, 1 de 8", status)
+        self.assertIn("1 de 8", bar)
+        self.assertNotIn(">1%<", bar)
+        ui._publish("Listo", ui.progress_markup(1, "Listo"), busy=False, fraction=1, label="Listo")
+        ui._last_poll = None
+
 
 class JobTests(unittest.TestCase):
     def test_plan_saves_the_instagram_file_beside_the_native_clip(self) -> None:
@@ -182,6 +230,57 @@ class JobTests(unittest.TestCase):
         finally:
             ui.finish_job()
             ui.clear_queue()
+
+    def test_generate_enqueues_the_requested_copies(self) -> None:
+        from klingtrix import ui
+
+        ui.finish_job()
+        ui.clear_queue()
+        self.assertIsNotNone(ui.begin_job())
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "lote-generar.png"
+                Image.new("RGB", (720, 1280), "white").save(path)
+                messages = list(ui.generate_clip(str(path), "the hair moves", None, "auto", 5, "720", True, 3))
+            self.assertIn("3 videos", messages[-1][0])
+            listed = ui.describe_queue()
+            self.assertIn("lote-generar-1.mp4", listed)
+            self.assertIn("lote-generar-3.mp4", listed)
+        finally:
+            ui.finish_job()
+            ui.clear_queue()
+
+    def test_step_lines_arrive_before_the_process_exits(self) -> None:
+        import subprocess
+        import sys
+        import time
+
+        from klingtrix.engine import _stream_lines
+
+        script = (
+            "import sys, time\n"
+            "sys.stdout.write('[Loading text encoder (Gemma)] ...\\n')\n"
+            "sys.stdout.write('\\rDenoising:   0%|          | 0/8 [00:00<?, ?it/s]')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(0.4)\n"
+            "sys.stdout.write('\\n')\n"
+            "sys.stdout.flush()\n"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        seen: list[tuple[float, str]] = []
+        started = time.monotonic()
+
+        def on_output(line: str) -> None:
+            seen.append((time.monotonic() - started, line))
+
+        _stream_lines(process, on_output)
+        process.wait(timeout=5)
+        early = [line for moment, line in seen if "Denoising" in line and moment < 0.3]
+        self.assertTrue(early, seen)
 
     def test_open_output_folder_asks_finder(self) -> None:
         from unittest.mock import patch
